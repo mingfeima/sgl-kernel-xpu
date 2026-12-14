@@ -56,8 +56,10 @@ Before writing any helper, check and reuse these canonical facilities:
 
 ### Preconditions & boundaries
 - Validate at the public entry and exit early on `numel() == 0` **after** checking shapes, dtypes, and devices so invalid empty tensors still fail fast.
-- Do not add speculative `INT32_MAX` checks on impossible dimensions unless narrowing an outer index to 32-bit; prefer carrying `int64_t` strides and indices end-to-end (`SO-1`..`SO-3`).
-- Avoid unnecessary `at::assert_no_partial_overlap(output, input)` checks when matching CUDA/Triton elementwise wrappers that write to `torch.empty_like(input)` or explicit `inplace=True` (unless an explicit test/contract requires rejecting aliasing).
+- **Check SGLang CUDA/Triton parity before adding or keeping host-side guards**:
+  - Do not add speculative `INT32_MAX` checks on impossible dimensions when kernel indices and grid ranges are 64-bit (`int64_t` / `size_t`, matching CUDA/Triton); only enforce 32-bit bounds when narrowing an outer index (`SO-4`).
+  - Avoid unnecessary `at::assert_no_partial_overlap(output, input)` checks when matching CUDA/Triton elementwise wrappers that treat partial overlap as caller UB (`torch.empty_like(input)` or `inplace=True`), unless an explicit contract requires rejecting aliasing.
+  - Whenever relaxing or omitting a legacy host check (e.g., overlap or 32-bit cap), declare the contract explicitly in a precondition comment at the C++ entry point and in the PR's *Assumptions and preconditions* section.
 
 ---
 
@@ -102,15 +104,16 @@ Before writing any helper, check and reuse these canonical facilities:
    - **Rotate in-place**: Do not allocate extra full-row arrays (`elements2[]`, `cos_vals[]`, `sin_vals[]`); rotating `elements[]` in-place cut GRF pressure and boosted `fused_qk_norm_rope (hd=256)` **+1.59x**.
 5. **Use SYCL single-precision math built-ins and `sycl::sincos`**:
    - Always write `sycl::exp`, `sycl::exp2`, `sycl::erf`, `sycl::tanh`, `sycl::rsqrt` (avoid `::erf` / `std::pow`, which can fall back to slow double/polynomial paths).
+   - Note precision and downstream effects: switching `::erf` (FP64 emulation) to FP32 `sycl::erf` narrows intermediate precision to float (matching CUDA FlashInfer, safe for FP16/BF16 outputs—state it in the PR); switching `expf` to `sycl::exp` in activation ops can flip ~0.2% of downstream UE8M0 power-of-2 boundaries against fused quant kernels that use a different formula/rounding (e.g. `sycl::tanh` + intermediate BF16 cast in `per_token_group_quant_8bit_v2.cpp`).
    - Use **`sycl::sincos(theta, &c)`** instead of separate `sycl::sin(theta)` + `sycl::cos(theta)` when full IEEE accuracy is needed (**1.75x** faster on `FusedQKNormRopeKernel` with identical accuracy); use `sycl::native::sin/cos` only where reduced precision is acceptable.
    - Note: Xe2 (`SYCL_INTEL_TARGET == 20`) has no hardware FP8 `fcvt`; only Xe35 (`>= 35`) supports `cute::Xe_Quantize_Optimized`.
 6. **Watch register pressure vs. L2 cache residency (`CacheInputs` / `ITERS`)**:
    - Caching full rows in thread registers (`vec_t reg[ITERS]`) saves a second DRAM read on decode and very large batches (`4096x2048`), but large `ITERS` (e.g. `ITERS = 8`, 128B/lane = ~32 GRFs) combined with small work-groups (`wg = 64`) can hurt by 7%–19% on L2-resident batches (`512/1024 x 4096/8192`) compared to a 2-pass `wg = 256` kernel that reloads from L1/L2.
    - Cap `kMaxNormCachedIters = 4` (`{1, 4, 0}`) or tune WG occupancy so register arrays never spill or starve EU threads.
-7. **Fill the GPU on decode (small `num_tokens`, large `dim`)**:
+7. **Fill the GPU on decode (small `num_tokens`, large `dim`) without regressing tiny latency-bound shapes**:
    - One-WG-per-row leaves `(gpu_subslice_count - num_tokens)` Xe-cores idle when `num_tokens` is small.
-   - For pure elementwise ops (`ActivationAndMulKernel`), split long rows across multiple WGs along `range<2>(num_tokens, row_groups * wg_size)` when `num_tokens < 2 * gpu_subslice_count` and `bound > kMinVecsPerSplitWg`.
-   - Fix `vec_size` narrowing guards so wide rows (`dim = 1024..4096`) do not prematurely shrink `vec_size` just to saturate `wg_size = 1024` (e.g., only shrink `vec_size` if `dim / vec_size < 32`).
+   - For pure elementwise ops (`ActivationAndMulKernel`), split long rows across multiple WGs along `range<2>(num_tokens, row_groups * wg_size)` when `num_tokens < 2 * gpu_subslice_count` and `bound > kMinVecsPerSplitWg`. Note that changing `>` to `>=` is a no-op if `bound / kMinVecsPerSplitWg == 1`, while shrinking `kMinVecsPerSplitWg` too far (e.g. `32`) hurts `1x14336`; also expect ~0.3 us multi-WG dispatch overhead on ~4–5 us small-batch shapes (`num_tokens ~ 16 < target_wgs`).
+   - Balance `vec_size` narrowing between bandwidth-bound batches and latency-bound decode: keep wide `vec_size = 8` on large-batch `dim = 1024..4096` (do not shrink just because `dim / vec_size < 1024`), **but** shrink `vec_size` on tiny latency-bound launches (`num_tokens * (dim / vec_size) < target_wgs * 32` and `(dim / next_vec) <= max_wg`) so more active lanes hide heavy transcendental latency (`8x` unrolled `sycl::tanh` in `gelu_tanh` regressed `1x1024` to `0.63x` until `vec_size` shrank to `1`).
 8. **Exact reduction-order matching & Clang `fp contract(off)` scope**:
    - When a fused kernel replaces a PyTorch eager BF16 chain bit-for-bit (e.g., `rmsnorm_scale_gate.cpp`, `fused_inplace_qknorm_rope(round_norm_before_rope=True)`), document the exact `torch-xpu` reduction tree (`kExactLanes`, chunk size, rounding points) and guard behind explicit preconditions.
    - **`#pragma clang fp contract(off)` is function-scoped**: when extracting a helper (e.g., `apply_eager_rope`) out of `operator()`, repeat `#pragma clang fp contract(off)` inside the helper itself or FMA contraction will re-enable on FP32 cache paths and break bit-exact parity.
@@ -124,12 +127,16 @@ Before writing any helper, check and reuse these canonical facilities:
    - `python3 .claude/skills/stride-overflow-safety/scan_stride_overflow.py --diff main` → 0 hits.
    - `pre-commit run --files $(git diff --name-only main...HEAD)` → clean.
 2. **Binary & kernel footprint (compare against `main` on the same build flags)**:
-   - Record unstripped (`build/src/libsgl-ops-sycl-*.so`) and stripped (wheel `_xe20/*.so`) byte sizes.
+   - Record unstripped (`build/src/libsgl-ops-sycl-*.so`) and stripped (wheel `_xe20/*.so` or `strip`) byte sizes together with the exact toolchain and flags (`torch` version, `icpx` version, `USE_SYCL_JIT`, `DPCPP_SYCL_TARGET`), since different `torch`/`icpx` versions shift `.so` sizes by ~1–2%.
    - Record `readelf -p .tgtsym <so> | grep -cE '^\s*\['` to confirm dead kernel instantiations were actually pruned.
-3. **Correctness & alignment coverage**:
+3. **Correctness, alignment & downstream checks**:
    - Run all affected pytest suites (`pytest -q tests/test_*.py`), including `0`-element tensors, odd tails, and **every** `vec_size` alignment tier (`32B/16B`, `8B` `kMaxVec/2`, and unaligned `N=1` scalar).
+   - If modifying activation math built-ins, also run downstream fused-vs-unfused quantization checks (e.g., `bench_per_token_group_quant_8bit_v2.py` `calculate_diff`) to catch UE8M0 scale boundary shifts early.
    - Derive every new tolerance from output dtype ULP + intermediate math error, and verify sensitivity against an injected bug.
 4. **Benchmark sweep (same device & driver, before vs. after `main`)**:
    - Cover decode (`batch = 1..20`), L2-resident medium batches (`128..1024`), and DRAM-resident large shapes (`4096..16384`), plus unaligned view slices if vector alignment logic changed.
-   - Watch out for benchmark bugs when refactoring (e.g., `.clone()` inside the timed lambda, wrong 1D weight byte counts, L2-resident runs masquerading as DRAM bandwidth, or concurrent `pytest`/GPU processes distorting timings).
-   - **Environment note**: Build with `source /opt/intel/oneapi/setvars.sh` + `USE_SYCL_JIT=ON`, then run `pytest` and benchmarks in a clean shell **without** `setvars.sh` if conda supplies `libsycl.so` (to avoid `LD_LIBRARY_PATH` `urGraphGetIdExp` symbol collisions).
+   - Watch out for benchmark bugs when refactoring (e.g., `.clone()` inside the timed lambda, wrong 1D weight byte counts, L2-resident runs masquerading as DRAM bandwidth, or concurrent `pytest`/GPU processes distorting timings), and cross-check summary metrics for arithmetic consistency (e.g. mean latency change vs mean bandwidth change).
+   - **Environment note**: Build with `source /opt/intel/oneapi/setvars.sh` + `USE_SYCL_JIT=ON`, then run `pytest` and benchmarks either in a clean shell without `setvars.sh` (for pure AOT tests) or, when a benchmark compiles JIT kernels at runtime (`bench_jit_*.py` needing `icpx` in `PATH`), source `setvars.sh` and prepend `$CONDA_PREFIX/lib` to `LD_LIBRARY_PATH` so conda's `libur_loader`/`libsycl` avoids `urGraphGetIdExp` symbol collisions.
+5. **PR description & placeholder sync before requesting review**:
+   - Verify `gh pr view <num> --json body -q .body` contains **zero** `<!-- AUTHOR: ... -->` placeholders before marking ready or requesting review; never reply `"Filled in ..."` on a thread without updating the actual PR body (if `gh pr edit --body-file` hits classic Projects deprecation errors, update via `gh api -X PATCH repos/<owner>/<repo>/pulls/<num> --input -` and re-read to verify).
+   - After every follow-up commit, re-sync `git diff --numstat`, test counts, tolerance formulas / max observed errors, `.so` sizes, and benchmark tables in the PR body to the exact HEAD commit, and explicitly note any side cleanups or tolerance changes in touched `benchmark/` or `tests/` files.
