@@ -1,6 +1,6 @@
 ---
 name: kernel-refactor-optimization
-description: Guide for refactoring and optimizing Intel XPU SYCL kernels in sgl-kernel-xpu without reinventing in-tree utilities. Covers code structure (trait/Params-based op consolidation, entry validation, anonymous-namespace isolation, avoiding at::opmath_type on SYCL types), AOT .so size reduction (template-axis pruning, DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2, uniform runtime flags), and Xe2/XPU performance patterns (16B aligned_vec access, register-only SG=32 vs SLM elimination, SG=16 vs SG=32 selection, eliminating int64 division and loop modulo via multi-dim grids / FastDivmod / uint32, sycl::native::exp2 / FP32 softmax / sycl::sincos, register-cache vs L2 trade-offs). Use when refactoring, consolidating, shrinking, or optimizing kernels under src/sycl/ and include/.
+description: Guide for refactoring and optimizing Intel XPU SYCL kernels in sgl-kernel-xpu without reinventing in-tree utilities. Covers code structure (trait/Params-based op consolidation, struct partial specialization, profiling macros, entry validation, anonymous-namespace isolation, avoiding at::opmath_type on SYCL types), AOT .so size reduction (template-axis pruning, DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2, uniform runtime flags), Xe2/XPU performance patterns (16B aligned_vec with mandatory A/B verification, branchless FP8/UE8M0 bit-ops, aggregate L2 working-set sizing, register-only SG=32 vs SLM elimination, eliminating int64 division), and Xe3P (CRI SKU4/SKU1) tuning. Use when refactoring, consolidating, shrinking, or optimizing kernels under src/sycl/ and include/.
 ---
 
 # Kernel Refactor & Optimization (sgl-kernel-xpu)
@@ -22,10 +22,10 @@ Before writing any helper, check and reuse these canonical facilities:
 
 | Need | Reuse | Notes |
 |---|---|---|
-| Vector pack type | [aligned_vec.h](../../../include/sgl_kernel/aligned_vec.h) (`aligned_vec<T, N>`) | Shared by AOT and JIT kernels; do not define local `struct alignas(...) vec` |
+| Vector pack type | [aligned_vec.h](../../../include/sgl_kernel/aligned_vec.h) (`aligned_vec<T, N>`, `load_aligned`, `store_aligned`) | Shared by AOT and JIT kernels; do not define local `struct alignas(...) vec` or load/store wrappers |
 | Vector width selection | [VecUtils.h](../../../src/sycl/VecUtils.h) (`kArchMaxVecBytes = 16`, `max_vec_size<T>()`, `get_vec_size(...)`) | Checks pointer alignment, outer strides, and inner dim (pass `has_tail=true` if kernel handles remainder) |
 | Vector width dispatch | [Utils.h](../../../src/sycl/Utils.h) (`DISPATCH_ALIGNED_VEC_SIZE` / `DISPATCH_ALIGNED_VEC_SIZE_NO_VEC2`) | Prunes widths `> MAX_VEC`; `NO_VEC2` skips `VEC = 2` and avoids outer-template Clang substitution bugs |
-| Input / shape / dtype checks | [Utils.h](../../../src/sycl/Utils.h) (`CHECK_INPUT`, `CHECK_LAST_DIM_CONTIGUOUS_INPUT`, `CHECK_SHAPE`, `CHECK_SAME_SHAPE`, `CHECK_DTYPE`, `CHECK_DTYPES`, `CHECK_ALIGNMENT`, `CHECK_EQ`) | `CHECK_INPUT(dim, dtype, t)` supports 1, 2, or 3 arguments; `CHECK_ALIGNMENT` checks base ptr only |
+| Input / shape / dtype checks | [Utils.h](../../../src/sycl/Utils.h) (`CHECK_INPUT`, `CHECK_LAST_DIM_CONTIGUOUS_INPUT`, `CHECK_SHAPE`, `CHECK_SAME_SHAPE`, `CHECK_DTYPE`, `CHECK_DTYPES`, `is_ptr_aligned`, `CHECK_ALIGNMENT`, `CHECK_EQ`, `divmod_idx`) | `CHECK_INPUT(dim, dtype, t)` supports 1, 2, or 3 arguments; `CHECK_ALIGNMENT` checks base ptr only; `divmod_idx` provides bounded `uint32_t` divmod with `int64_t` fallback |
 | Dtype, index & bool dispatch | [Utils.h](../../../src/sycl/Utils.h) (`AT_DISPATCH_FLOATING_TYPES_V2`, `SYCL_DISPATCH_FLOATING_TYPES_V1/V2/V3`, `AT_DISPATCH_INDEX_TYPES`, `SGL_DISPATCH_BOOL*`) | Prefer `V2` (no `double`) and `AT_DISPATCH_INDEX_TYPES` (`index_t`); use `SYCL_DISPATCH_*` only when SYCL types are needed |
 | FP8 / FP4 quant helpers | [QuantUtils.h](../../../src/sycl/QuantUtils.h) (`cvt_float_to_fp8_e4m3`, `castToUE8M0`, `invScaleUE8M0`), [Fp4Utils.h](../../../src/sycl/Fp4Utils.h) | Shared FP8 saturation-cast + UE8M0 + E2M1 helpers; Xe2 uses SW FP8 conversion (no hardware `fcvt`) |
 | Cached XPU device queries | [Device.h](../../../src/sycl/Device.h) (`get_device_info`, `current_device_id`, `get_current_queue`, `is_bmg`, `is_xe3p`, `device_*`) | Thread-safe cached `DeviceInfo`; never call raw `getDeviceProperties` or `std::getenv` per call |
@@ -43,16 +43,18 @@ Before writing any helper, check and reuse these canonical facilities:
 3. **Unify variants via `enum class OpKind` + `OpTraits<Kind>` and `Params` structs**:
    - Encode op metadata (`name`, `flops`, compile-time flags like `add_residual`, elementwise `apply()`, `kMaxVec`, `kSupportsEager`) in `OpTraits<Kind>` (and use sentinel `kHeadDim = 0` when unifying fixed-dim warp fast paths with a single dynamic CTA fallback).
    - Bundle shared kernel arguments into a trivially-copyable `*Params<scalar_t, index_t>` struct instead of repeating 15+ argument lists across Warp/CTA/Eager launchers.
-   - Standardize kernel template parameter names on `scalar_t` and `index_t` (not ad-hoc `DType`/`PosT`).
+   - Standardize kernel template parameter names on `scalar_t`, `dst_t`, and `index_t` (not ad-hoc `DType`/`DST_DTYPE`/`PosT`), and pair `Vec` ↔ `Val` helper names (`QuantizeVec` / `QuantizeVal`).
+   - Encapsulate arch-specific or dtype-bound behavior in **struct partial specializations** + arch constants (e.g., `QuantizeVec<dst_t, VEC, USE_XE35>`, `SiluMul<dst_t>`, `kDefaultSubGroupSize`, `kFP8SubGroupSize`) rather than scattering `#if SYCL_INTEL_TARGET == 35` blocks or extra `bool FAST_MATH` template flags.
+   - Add a concise `[NB]:` header comment at the top of consolidated `.cpp` files stating `parallel on [dim0, dim1]` for each kernel and any Xe2 vs. Xe3P differences.
 4. **Never use `at::opmath_type<scalar_t>` inside `SYCL_DISPATCH_*`**:
    - PyTorch's `at::OpMathType` specializes `at::Half` and `at::BFloat16`, **not** `sycl::half` or `sycl::ext::oneapi::bfloat16` — inside `SYCL_DISPATCH_*`, `at::opmath_type<scalar_t>` silently collapses to half precision!
    - Use explicit `float` for `V2` (FP32/FP16/BF16), or `std::conditional_t<std::is_same_v<scalar_t, double>, double, float>` for `V3`.
-5. **Keep macros minimal and idiomatic**:
-   - Prefer templates and `if constexpr` over preprocessor macros; keep file-local macros (like `SGL_DISPATCH_HEAD_DIM` or FP8 extensions that would pull `cutlass/float8.h` into `Utils.h`) scoped locally rather than polluting `Utils.h`.
+5. **Keep dispatch and macros clean and idiomatic**:
+   - Prefer `macro + switch` for fixed constant dispatch (`vecs_per_thread`, `group_size`) and `SGL_DISPATCH_BOOL*` for booleans over deeply nested generic template lambdas; keep file-local macros scoped locally and `#undef` them after use.
    - `AT_DISPATCH_V2` requires `NAME` to be a compile-time `constexpr` string literal (e.g. `ApplyNorm ? "op_a" : "op_b"`, not a runtime `const char*`).
-6. **Preserve API/registration hygiene**:
+6. **Preserve API/registration & profiling hygiene**:
    - Export public C++ ops in `include/sgl_kernel_ops.h` and register in `src/torch_extension_sycl.cc` under `&at::native::xpu::<op>`.
-   - Use `SGL_PERF_SCOPE(op, queue, bytes, flops)` (lazy evaluation, `((void)0)` when `CUTLASS_SYCL_PROFILING_ENABLED` is off) instead of manual `#if defined(...)` blocks.
+   - **Never repeat `#if defined(CUTLASS_SYCL_PROFILING_ENABLED)` blocks per entry**: use `SGL_PERF_SCOPE(op, queue, bytes, flops)` or a single file-local macro (e.g., `QUANT_PERF_SCOPE(op, queue, in, out_q, out_s)`) that computes bytes/flops only when profiling is enabled and expands to `((void)0)` otherwise.
 
 ### Preconditions & boundaries
 - Validate at the public entry and exit early on `numel() == 0` **after** checking shapes, dtypes, and devices so invalid empty tensors still fail fast.
@@ -79,14 +81,16 @@ Before writing any helper, check and reuse these canonical facilities:
    - Drop `double` (`FP64`) dispatch where CUDA does not support it (`AT_DISPATCH_FLOATING_TYPES_V2` instead of `AT_DISPATCH_FLOATING_TYPES_AND2`).
    - Bound register-cached `ITERS` buckets to what actually helps (e.g., `{1, 4, 0}` vs `{1..8, uncached}`).
    - Keep CTA fallbacks outside `VEC_SIZE` and `kHeadDim` template axes when scalar runtime-dim staging is only a rare corner case.
+   - **Watch out for runtime `if` instantiating dead arch templates**: writing `if (kFP8SubGroupSize == 16 && ...)` with a hardcoded `<16, 16>` call still instantiates dead `<16, 16>` kernels on Xe2 (`kFP8SubGroupSize == 32`). Pass arch constants directly (`<kFP8SubGroupSize, kV2FP8VecBytes>`) so C++ deduplicates identical instantiations, or guard with `if constexpr`.
 
 ---
 
 ## 4. XPU / Xe2 Performance Optimization Tips
 
-1. **Respect the 16-byte (`kArchMaxVecBytes = 16`) vector width**:
+1. **Respect the 16-byte (`kArchMaxVecBytes = 16`) vector width — and verify with controlled A/B**:
    - On Xe2 (BMG), 128-bit (16B) vector loads/stores (`aligned_vec<bf16/half, 8>` or `aligned_vec<float, 4>`) match LSC hardware transactions. 32B loads/stores degrade throughput (e.g. `ScaleResidualNormScaleShift` FP32 improved **1.35x–1.67x** moving from `vec=8` to `vec=4`).
-   - Always dereference `reinterpret_cast<const Vec*>(ptr)[i]` / `*reinterpret_cast<const Vec*>(ptr)` rather than calling `sycl::vec::load/store` member helpers, which can scalarize under IGC.
+   - Use `load_aligned<T, N>` / `store_aligned<T, N>` (or `reinterpret_cast<const Vec*>(ptr)[i]`) rather than `sycl::vec::load/store`, which can scalarize under IGC. **Always run a controlled A/B benchmark** (toggling *only* `aligned_vec` vs `sycl::vec::load/store` with all other kernel code identical) to confirm the real gain on the target op: e.g. in `Quant.cpp`, A/B proved **+26%–33%** on bandwidth-bound `int8` (`1.33x`) and `mxfp4` (`1.26x`), while heavy SW `cutlass::float_e4m3_t` initially masked the memory gain until the conversion bottleneck was removed.
+   - **Never put `if (aligned)` branches inside hot device loops** (doubles load/store instructions and GRF pressure), and avoid silent host `clone()`/`copy_()` fallbacks on 16B-aligned ops: enforce `CHECK_ALIGNMENT` at entry (PyTorch XPU allocator tensors are 512B-aligned), or use `get_vec_size` + `DISPATCH_ALIGNED_VEC_SIZE` when arbitrary unaligned slices must be supported.
    - For interleaved pair kernels (e.g., `[gate, up]` in `SwigluInterleavedKernel`), prefer **two 16B `Vec` loads** (`in_vec[2*i]`, `in_vec[2*i + 1]`) over one 32B `aligned_vec<T, 2*N>` load: it keeps memory accesses at 16B, reuses `get_vec_size(..., /*has_tail=*/true)`, and lets 16B/8B-aligned slices vectorize instead of falling back to scalar (+29% to +53% on BF16 slices).
 2. **Eliminate device integer division (`int64_t` and inner-loop `%`)**:
    - Intel Xe GPUs have no native integer divide instruction: compile-time constant divisors fold to shifts/magic multiplies, runtime `uint32_t`/`int32_t` div lowers to ~15–30 instructions (`math.inv` approx), and **`int64_t` div/mod** expands to long software sequences that inflate GRF usage (caused **-10% to -31%** regressions in `Rope.cpp`, and **+5%–7.6%** gain in `FusedQIndexerRopeHadamardQuant` when narrowed to `uint32_t`).
@@ -113,9 +117,10 @@ Before writing any helper, check and reuse these canonical facilities:
      - **Always promote `bf16`/`fp16` to `fp32` for `exp` and softmax**: Xe EM has no native `bf16` `math.exp` (`bf16 -> fp32` is nearly free), `bf16`'s 7-bit mantissa loses accuracy in `exp` + `sum` reductions, and `fp16` overflows easily. Compute `max`, `native::exp(2)`, `sum`, and `1.0f / sum` in `fp32`, and cast back only on final store (`OP-7`).
    - Note precision and downstream effects: switching `::erf` (FP64 emulation) to FP32 `sycl::erf` narrows intermediate precision to float (matching CUDA FlashInfer, safe for FP16/BF16 outputs—state it in the PR); switching `expf` to `sycl::exp` in activation ops can flip ~0.2% of downstream UE8M0 power-of-2 boundaries against fused quant kernels that use a different formula/rounding (e.g. `sycl::tanh` + intermediate BF16 cast in `per_token_group_quant_8bit_v2.cpp`).
    - Use **`sycl::sincos(theta, &c)`** instead of separate `sycl::sin(theta)` + `sycl::cos(theta)` when full IEEE accuracy is needed (**1.75x** faster on `FusedQKNormRopeKernel` with identical accuracy); use `sycl::native::sin/cos` only where reduced precision is acceptable.
-   - Note: Xe2 (`SYCL_INTEL_TARGET == 20`) has no hardware FP8 `fcvt`; only Xe35 (`>= 35`) supports `cute::Xe_Quantize_Optimized`.
-6. **Watch register pressure vs. L2 cache residency (`CacheInputs` / `ITERS`)**:
+   - **Replace heavy SW FP8/UE8M0/FP4 conversions with branchless bit-ops on Xe2**: generic `cutlass::float_e4m3_t(float)` / `c10::Float8_e4m3fn(float)` carries NaN/Inf/branch logic that can eat >50% of kernel time. For finite clamped values (`[-448, 448]`), reuse [QuantUtils.h](../../../src/sycl/QuantUtils.h) `cvt_float_to_fp8_e4m3`, `castToUE8M0`, and `invScaleUE8M0` (boosted `Quant.cpp` FP8 ops **1.7x–4.0x** on B60). Note: `sycl::native::exp`/`recip` is safe and faster for 4-bit MXFP4 fusion (`SiluMul<fp4_e2m1_tag>`), while 8-bit UE8M0 fusion requires full-precision `sycl::exp` to avoid flipping borderline power-of-2 scales.
+6. **Watch register pressure vs. L2 cache residency (`CacheInputs` / `ITERS` & concurrent working set)**:
    - Caching full rows in thread registers (`vec_t reg[ITERS]`) saves a second DRAM read on decode and very large batches (`4096x2048`), but large `ITERS` (e.g. `ITERS = 8`, 128B/lane = ~32 GRFs) combined with small work-groups (`wg = 64`) can hurt by 7%–19% on L2-resident batches (`512/1024 x 4096/8192`) compared to a 2-pass `wg = 256` kernel that reloads from L1/L2.
+   - **Watch aggregate concurrent working set against L2 size (18 MB on B60, 32 MB on Xe3P)**: even when a single row is small (e.g., 14 KiB), a `1 SG = 1 token` two-pass kernel puts ~1,280 concurrent tokens in flight (~26 MB read+write > 18 MB L2), causing Pass-2 DRAM reloads (`259 GB/s`). Switching wide rows (`hidden_dim >= 2048`) to `1 WG=256/token` with `CACHED_ITERS=4` register-only single-pass cache (`<= 8192`, 0 SLM) lifted `per_token_quant_fp8 (4096x7168)` from `259 -> 378 GB/s`.
    - Cap `kMaxNormCachedIters = 4` (`{1, 4, 0}`) or tune WG occupancy so register arrays never spill or starve EU threads.
 7. **Fill the GPU on decode (small `num_tokens`, large `dim`) without regressing tiny latency-bound shapes**:
    - One-WG-per-row leaves `(gpu_subslice_count - num_tokens)` Xe-cores idle when `num_tokens` is small.
@@ -127,7 +132,37 @@ Before writing any helper, check and reuse these canonical facilities:
 
 ---
 
-## 5. Verification Checklist for Refactor & Optimization PRs
+## 5. Xe3P (CRI SKU4 & SKU1) Tuning Guide
+
+Xe3P (`DPCPP_SYCL_TARGET=cri`, `SYCL_INTEL_TARGET == 35`) ships two distinct SKUs whose roofline inflection points differ dramatically from Xe2 (Arc Pro B60):
+
+| Metric | Xe2 — Arc Pro B60 (BMG) | Xe3P — CRI SKU4 (`0x674F`) | Xe3P — CRI SKU1 (`0x674C`) |
+|---|---|---|---|
+| Target / Macro | `bmg` / `SYCL_INTEL_TARGET == 20` | `cri` / `SYCL_INTEL_TARGET == 35` | `cri` / `SYCL_INTEL_TARGET == 35` (`cute::is_cri_sku1`) |
+| XeCores / Clock | 20 / ~2.4 GHz | 32 / **2.5 GHz** | 32 / **2.0 GHz** |
+| GRF Modes | **256 GRF only** | 256 / 512 GRF (512 halves threads/EU) | 256 / 512 GRF (512 halves threads/EU) |
+| L2 / DRAM BW | **18 MB** / **456 GB/s** | **32 MB** / **~1233 GB/s** (16 MSU) | **32 MB** / **>1233 GB/s** (20 MSU) |
+| DPAS Peak (BF16 / 8b / 4b) | 98 / 197 / — TFLOPS | 300 / 600 / 1200 TFLOPS (`dpas_rate=1`) | 512 / 1024 / 2048 TFLOPS (`dpas_rate=2`) |
+| FP32 Vector Peak | ~12.3 TFLOPS | ~20.5 TFLOPS | **~11.77 TFLOPS** |
+| DPAS(BF16) : FP32 Vector | ~8 : 1 | ~14.6 : 1 | **~43.5 : 1** |
+| Native ISA | `int8 x int4` DPAS; **no** FP8/FP4/BDPAS | Native FP8/FP4 DPAS + BDPAS; **no** `int8 x int4` DPAS; **no** FP8 E4M3 -> BF16 `fcvt` | Same as SKU4 |
+
+### Key Xe3P optimization rules
+
+1. **Avoid the SKU1 Vector Engine (XVE) bottleneck**:
+   - On SKU1, DPAS throughput doubles while XVE (FP32 Softmax/Norm/Activation, INT32 address math, SW `fcvt`, EM `exp`/`rsqrt`) is *slower* than SKU4 (2.0 GHz vs 2.5 GHz; `DPAS:Vector ~ 43.5:1`).
+   - **DPAS kernels**: never place heavy dequantization or complex Vector/EM work inside DPAS mainloops on SKU1 (offload FP8/MXFP8 dequant to pre-pass kernels when needed); prefer larger M×N tiles to amortize Softmax/Epilogue Vector overhead.
+   - **FP8 quantization kernels**: whenever `SYCL_INTEL_TARGET == 35`, select `SG=16` (`kFP8SubGroupSize = 16`) and dispatch through a `QuantizeVec<cutlass::float_e4m3_t, VEC, true>` specialization calling `cute::Xe_Quantize_Optimized` (fused `mul + F32->HF + fcvt HF->E4M3`), offloading conversion from XVE across all FP8 ops (`v1`, `v2`, `per_token_quant_fp8`, `per_tensor_quant_fp8`).
+   - Replace `log2`/`exp2`/`fdiv` with bit-ops (`castToUE8M0`, `invScaleUE8M0`, FP4 exponent extraction) and use `sycl::native::exp2` / `sycl::native::exp` where the op's precision contract allows.
+2. **Keep bandwidth-bound SIMT kernels in 256-GRF mode**:
+   - Decode, RMSNorm, RoPE, Quant, and GDN Decode do not use DPAS; SKU1 has no compute advantage over SKU4 and needs maximum bytes-in-flight to saturate >1233 GB/s DRAM (~4000-cycle latency).
+   - Keep per-lane register caches `<= 64B/lane` (within 256 GRF) so threads/EU occupancy does not drop by 2x into 512-GRF mode.
+3. **Runtime SKU1 vs. SKU4 dispatch**:
+   - Standard SYCL queries (`max_compute_units`, `global_mem_cache_size`, `max_clock_frequency`) do **not** expose `dpas_rate` or actual DRAM bandwidth. When host-side SKU differentiation is needed, query `sycl::ext::intel::info::device::device_id` (`0x674C` for SKU1 vs `0x674F` for SKU4).
+
+---
+
+## 6. Verification Checklist for Refactor & Optimization PRs
 
 1. **Static & rule gates**:
    - `python3 .claude/skills/op-coding-rules/scan_op_rules.py --diff main` → 0 unexpected hits.
