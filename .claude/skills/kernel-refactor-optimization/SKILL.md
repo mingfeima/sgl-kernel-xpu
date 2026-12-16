@@ -30,6 +30,7 @@ Before writing any helper, check and reuse these canonical facilities:
 | FP8 / FP4 quant helpers | [QuantUtils.h](../../../src/sycl/QuantUtils.h) (`cvt_float_to_fp8_e4m3`, `castToUE8M0`, `invScaleUE8M0`), [Fp4Utils.h](../../../src/sycl/Fp4Utils.h) | Shared FP8 saturation-cast + UE8M0 + E2M1 helpers; Xe2 uses SW FP8 conversion (no hardware `fcvt`) |
 | Cached XPU device queries | [Device.h](../../../src/sycl/Device.h) (`get_device_info`, `current_device_id`, `get_current_queue`, `is_bmg`, `is_xe3p`, `device_*`) | Thread-safe cached `DeviceInfo`; never call raw `getDeviceProperties` or `std::getenv` per call |
 | Norm WG sizing | [Norm.h](../../../src/sycl/Norm.h) (`wide_rows_per_wave`, `max_workgroup_for_row`, `occupancy_limited_workgroup`) | Free row-WG heuristics for one-WG-per-row reductions |
+| Sub-group XOR butterfly | [SubGroupReduce.h](../../../src/sycl/SubGroupReduce.h) (`subgroup_reduce_xor`, `subgroup_reduce_xor_strided`, `MaxOp`, `SumOp`, `Top2Op`, `ArgMaxOp`, `WeightedArgMaxOp`) | Compile-time constant XOR masks (`16/8/4/2/1`) so IGC emits single-instruction hardware swizzles |
 | Kernel launch & SLM | [SYCLHelpers.h](../../../src/sycl/SYCLHelpers.h) (`sycl_kernel_submit`, `__SYCL_KER_CONFIG_CONVENTION__`) | Tracks events automatically when `CUTLASS_SYCL_PROFILING_ENABLED` is set |
 | Profiling | [SGLKernelPerf.h](../../../src/sycl/SGLKernelPerf.h) (`SGL_PERF_SCOPE`, `SGL_KERNEL_PERF_SCOPE`, `SGL_KERNEL_PERF_BEGIN`/`END`) | `SGL_PERF_SCOPE(op, queue, bytes, flops)` compiles to `((void)0)` when profiling is off (no `#if` boilerplate) |
 
@@ -45,7 +46,12 @@ Before writing any helper, check and reuse these canonical facilities:
    - Bundle shared kernel arguments into a trivially-copyable `*Params<scalar_t, index_t>` struct instead of repeating 15+ argument lists across Warp/CTA/Eager launchers.
    - Standardize kernel template parameter names on `scalar_t`, `dst_t`, and `index_t` (not ad-hoc `DType`/`DST_DTYPE`/`PosT`), and pair `Vec` ↔ `Val` helper names (`QuantizeVec` / `QuantizeVal`).
    - Encapsulate arch-specific or dtype-bound behavior in **struct partial specializations** + arch constants (e.g., `QuantizeVec<dst_t, VEC, USE_XE35>`, `SiluMul<dst_t>`, `kDefaultSubGroupSize`, `kFP8SubGroupSize`) rather than scattering `#if SYCL_INTEL_TARGET == 35` blocks or extra `bool FAST_MATH` template flags.
-   - Add a concise `[NB]:` header comment at the top of consolidated `.cpp` files stating `parallel on [dim0, dim1]` for each kernel and any Xe2 vs. Xe3P differences.
+   - Add a concise `/* [NB]: ... */` header comment right after `#include`s (before `namespace {`) for each consolidated `.cpp`:
+     - State the primary input/output tensor shapes, explicitly calling out which dimensions are **parallel** vs. **serial/reduced**, plus key optimization points (e.g., 0 SLM, 0 WG barrier, Xe2 vs. Xe3P differences).
+     - Express blocking / tiling as a two-step tensor transform (`view` then `transpose`), e.g.:
+       `[M, K] -> view [M/BM, BM, K/BK, BK] -> transpose [M/BM, K/BK, BM, BK]` (or for `moe_sum`: `[T, K, H] -> view [T, K, H/(WG*VEC), WG, VEC] -> transpose [T, H/(WG*VEC), WG, K, VEC]`, parallel on `(T, H/(WG*VEC), WG)`, serial on `K`).
+     - Document public `SGL_KERNEL_EXPORT` entry points at the top of each function with a brief formula + each input/output shape and preconditions.
+     - **Never reference internal skill rule IDs** (such as `SO-1`, `SO-6`, `OP-7`) in source/test comments; explain the concrete engineering reason directly (e.g., `int64_t prevents 32-bit offset overflow`).
 4. **Never use `at::opmath_type<scalar_t>` inside `SYCL_DISPATCH_*`**:
    - PyTorch's `at::OpMathType` specializes `at::Half` and `at::BFloat16`, **not** `sycl::half` or `sycl::ext::oneapi::bfloat16` — inside `SYCL_DISPATCH_*`, `at::opmath_type<scalar_t>` silently collapses to half precision!
    - Use explicit `float` for `V2` (FP32/FP16/BF16), or `std::conditional_t<std::is_same_v<scalar_t, double>, double, float>` for `V3`.
@@ -81,6 +87,7 @@ Before writing any helper, check and reuse these canonical facilities:
    - Drop `double` (`FP64`) dispatch where CUDA does not support it (`AT_DISPATCH_FLOATING_TYPES_V2` instead of `AT_DISPATCH_FLOATING_TYPES_AND2`).
    - Bound register-cached `ITERS` buckets to what actually helps (e.g., `{1, 4, 0}` vs `{1..8, uncached}`).
    - Keep CTA fallbacks outside `VEC_SIZE` and `kHeadDim` template axes when scalar runtime-dim staging is only a rare corner case.
+   - Fold power-of-2 dimension switches (e.g., 10-way `NUM_EXPERTS` `1..512` in `TopKSoftMax`/`TopKSigMoid`) into `LDG_PER_THREAD` (`{1, 2}` for 2B, `{1, 2, 4}` for 4B) via `DISPATCH_ALIGNED_VEC_SIZE` + runtime power-of-2 `threads_per_row` (bit shift/mask, no division): shrank `TopKSigMoid + TopKSoftMax` from `66 -> 22` kernels while speeding them up.
    - **Watch out for runtime `if` instantiating dead arch templates**: writing `if (kFP8SubGroupSize == 16 && ...)` with a hardcoded `<16, 16>` call still instantiates dead `<16, 16>` kernels on Xe2 (`kFP8SubGroupSize == 32`). Pass arch constants directly (`<kFP8SubGroupSize, kV2FP8VecBytes>`) so C++ deduplicates identical instantiations, or guard with `if constexpr`.
 
 ---
@@ -106,6 +113,11 @@ Before writing any helper, check and reuse these canonical facilities:
      - `FusedNormRopeFlashMLAKernel (hd=512)` (4-lane XOR reduction for 64-elem UE8M0 scales): **2.29x–5.20x** (`bs=4096` FP8 `212.7 -> 40.9 us`)
      - `FusedNormRopeIndexerKernel (hd=128)` (128-pt FWHT via 5 sub-group XOR butterflies, 0 SLM vs 3 SLM arrays + 8 barriers): **2.83x–3.75x** (`212 -> 56.6–74.6 us`).
    - Also drop redundant `sycl::group_barrier(sg)` around `sycl::permute_group_by_xor` (sub-group shuffles are implicitly synchronized).
+   - **Eliminate idle-lane waste from CUDA warp-packed ports (`if (lane < G)`)**: CUDA often packs multiple rows into one 32-thread warp (`ROWS_PER_WARP = 32 / G`). If a SYCL port switches to 1 `SG=32` per row while keeping `if (lane < G)` (e.g., `G=8` on DeepSeek-V3 `moe_fused_gate`), 75% of SIMD lanes sit idle and live lanes carry 4x more registers. Split the row across all 32 lanes (`lanes_per_group = 32 / G`, `VPT = E / 32`) with coalesced 8B/16B loads and carry auxiliary payloads (e.g., unbiased weight) inside the argmax butterfly (`WeightedArgMaxOp`) so lane 0 writes directly without dynamic `sycl::select_from_group` or global read-back (**2.91x–3.76x** speedup on `moe_fused_gate`, `4096x256: 213 -> 73.3 us`).
+   - **Use compile-time constant XOR masks (`16/8/4/2/1`) for sub-group butterflies**: replace runtime `for (mask = n/2; mask > 0; mask >>= 1) permute_group_by_xor(sg, v, mask)` with [SubGroupReduce.h](../../../src/sycl/SubGroupReduce.h) (`subgroup_reduce_xor` / `subgroup_reduce_xor_strided`), which guards constant masks by subgroup-uniform width/stride so IGC lowers each step to a single hardware swizzle without multiplying kernel instantiations (**1.65x–2.34x** speedup on `topk_sigmoid` / `topk_softmax`).
+   - **Avoid dynamic indexing on local register arrays (GRF → scratch spill) and verify unroll/math occupancy impact**:
+     - Writing `row_chunk[runtime_idx] = val` forces IGC to spill `row_chunk[]` to scratch memory; for small register arrays (`VPT <= 16`), replace with a `#pragma unroll` constant-index match (`for (int i = 0; i < VPT; ++i) if (i == target) row_chunk[i] = val;`). Also avoid taking the address of a local array (`reinterpret_cast<Vec*>(local_arr)`) when it is later dynamically indexed, as that breaks SROA.
+     - Conversely, on kernels already near the GRF/occupancy cliff (e.g., two 32-element local arrays in `moe_fused_gate` fallback), unrolling 32-way clears or expanding `native::exp2` can push registers over the threshold and halve EU occupancy (`213 -> 364 us`); always A/B-benchmark large batches (`M = 1024..4096`).
 4. **Pick `sub_group_size` (`16` vs `32`) and in-place register flow by bottleneck**:
    - **`SG=16`** wins on BF16/FP16 memory-bound `hd <= 128` (`8` elems/lane → 16B `VecSize=8`) and handles `hd=96` (`96/16=6` even).
    - **`SG=32`** wins when compute, register pressure, or software FP8 conversions dominate (`cutlass::float_e4m3_t`, `hd=256`, `hd=512`): halves per-lane work/conversions and improved `fused_qk_rope` / `fused_qk_norm_rope` FP8 & `hd=256` by **1.30x–2.22x**.
