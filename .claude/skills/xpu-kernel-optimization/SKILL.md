@@ -56,7 +56,7 @@ Before writing any helper, check and reuse these canonical facilities:
    - PyTorch's `at::OpMathType` specializes `at::Half` and `at::BFloat16`, **not** `sycl::half` or `sycl::ext::oneapi::bfloat16` — inside `SYCL_DISPATCH_*`, `at::opmath_type<scalar_t>` silently collapses to half precision!
    - Use explicit `float` for `V2` (FP32/FP16/BF16), or `std::conditional_t<std::is_same_v<scalar_t, double>, double, float>` for `V3`.
 5. **Keep dispatch and macros clean and idiomatic**:
-   - Prefer `macro + switch` for fixed constant dispatch (`vecs_per_thread`, `group_size`) and `SGL_DISPATCH_BOOL*` for booleans over deeply nested generic template lambdas; keep file-local macros scoped locally and `#undef` them after use.
+   - **Never write `std::integral_constant<...>{}` tag-dispatch lambdas** (`launch(std::integral_constant<uint32_t, 4>{})`): always use `DISPATCH_ALIGNED_VEC_SIZE` (for vector width), `SGL_DISPATCH_BOOL*` (for booleans), or a file-local `macro + switch` (for fixed constants like `wg_size`, `vecs_per_thread`, `group_size`); `#undef` file-local macros immediately after use.
    - `AT_DISPATCH_V2` requires `NAME` to be a compile-time `constexpr` string literal (e.g. `ApplyNorm ? "op_a" : "op_b"`, not a runtime `const char*`).
 6. **Preserve API/registration & profiling hygiene**:
    - Export public C++ ops in `include/sgl_kernel_ops.h` and register in `src/torch_extension_sycl.cc` under `&at::native::xpu::<op>`.
