@@ -23,9 +23,13 @@
   TORCH_CHECK((x).dim() > 0 && (x).stride(-1) == 1, #x " must be contiguous at last dimension")
 #define CHECK_DIM(d, x) TORCH_CHECK((x).dim() == (d), #x " must be a " #d "D tensor")
 
+inline bool is_ptr_aligned(const void* ptr, size_t alignment) {
+  return (reinterpret_cast<std::uintptr_t>(ptr) % alignment) == 0;
+}
+
 // CHECK_ALIGNMENT(positive byte constant, tensor): checks the base pointer only.
 #define CHECK_ALIGNMENT(bytes, x) \
-  TORCH_CHECK(reinterpret_cast<std::uintptr_t>((x).data_ptr()) % (bytes) == 0, #x " must be ", (bytes), "-byte aligned")
+  TORCH_CHECK(is_ptr_aligned((x).data_ptr(), (bytes)), #x " must be ", (bytes), "-byte aligned")
 
 #define CHECK_DTYPE(dtype, x) \
   TORCH_CHECK((x).scalar_type() == (dtype), #x " must have dtype ", (dtype), ", got ", (x).scalar_type())
