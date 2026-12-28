@@ -46,7 +46,12 @@ Before writing any helper, check and reuse these canonical facilities:
    - Bundle shared kernel arguments into a trivially-copyable `*Params<scalar_t, index_t>` struct instead of repeating 15+ argument lists across Warp/CTA/Eager launchers.
    - Standardize kernel template parameter names on `scalar_t`, `dst_t`, and `index_t` (not ad-hoc `DType`/`DST_DTYPE`/`PosT`), and pair `Vec` ↔ `Val` helper names (`QuantizeVec` / `QuantizeVal`).
    - **Naming & comment conventions**:
-     - Namespaces: never use underscores in namespace names (use `conv1d`, `reduce`, etc., never `sgl_conv1d` or `sgl_sycl`).
+     - Namespaces:
+       - Public PyTorch-exported op entry points (`include/sgl_kernel_ops.h` & `.cpp` exports): `namespace at::native::xpu`.
+       - `.cpp` internal kernels, traits, `Params`, and launchers: anonymous `namespace {}`.
+       - Pure SYCL shared primitive headers (`SubGroupReduce.h`, etc., PyTorch-independent): `namespace sgl` (`sgl::subgroup_reduce_xor`, `sgl::SumOp`).
+       - Pure SYCL domain/op core headers (`Conv1d.h`, etc.): one-level domain noun `namespace sgl::<domain>` (`sgl::conv1d`, `sgl::fp4`, `sgl::gdn`).
+       - Never use underscores in namespace names (`sgl_sycl`, `sgl_conv1d`), never create bare global verb/generic namespaces (`reduce::`, `detail::`, `utils::`), and never duplicate function name prefixes in the namespace.
      - Macro variants: for overload-like macro variants, suffix `_EXT` when there are two variants (e.g., `SGL_KERNEL_PERF_SCOPE_EXT`), or `2` when there are multiple variants.
      - Vector aliases: use `Vec` when a kernel uses a single vector type (`iVec` for integer vectors); when mixing FP32 and BF16/FP16, use `fVec` and `bVec` (`half` also uses `bVec`).
      - Self-documenting `constexpr` names: write `kVecSize`, `kWorkGroupSize`, `kChannelsPerBlock`, `kChannelsPerSubGroup`, `kSlmElemsPerSubGroup` instead of terse `kVec`/`kWG`/`kBlockD`.
